@@ -12,9 +12,6 @@ import json
 import csv
 import argparse
 import re
-import threading
-import time
-import itertools
 
 # Optional dependencies
 try:
@@ -24,16 +21,16 @@ except ImportError:
     HAS_CLIPBOARD = False
 
 try:
-    from colorama import init, Fore, Back, Style
+    from colorama import init, Fore, Style
     init(autoreset=True)
     HAS_COLOR = True
 except ImportError:
     HAS_COLOR = False
+    # Stub out colorama so the rest of the code works
     class _Stub:
         def __getattr__(self, _):
             return ""
     Fore = _Stub()
-    Back = _Stub()
     Style = _Stub()
 
 
@@ -61,52 +58,6 @@ def mask(password):
     return "•" * 8 if password else "(none)"
 
 
-# ── spinner ───────────────────────────────────────────────────────────────────
-
-class Spinner:
-    """Displays a spinner in the terminal while a blocking task runs."""
-
-    FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-
-    def __init__(self, label="Scanning saved networks"):
-        self._label = label
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._spin, daemon=True)
-
-    def _spin(self):
-        for frame in itertools.cycle(self.FRAMES):
-            if self._stop.is_set():
-                break
-            sys.stdout.write(
-                f"\r  {Fore.CYAN}{frame}{Style.RESET_ALL}  {self._label}..."
-            )
-            sys.stdout.flush()
-            time.sleep(0.08)
-
-    def __enter__(self):
-        self._thread.start()
-        return self
-
-    def __exit__(self, *_):
-        self._stop.set()
-        self._thread.join()
-        sys.stdout.write("\r" + " " * (len(self._label) + 12) + "\r")
-        sys.stdout.flush()
-
-
-# ── banner ────────────────────────────────────────────────────────────────────
-
-def print_banner():
-    system = platform.system()
-    os_label = {"Windows": "Windows", "Darwin": "macOS", "Linux": "Linux"}.get(system, system)
-    title = f"  wifipass  ·  {os_label}"
-    width = len(title) + 4
-    print()
-    print(f"  {Fore.CYAN}╭{'─' * width}╮{Style.RESET_ALL}")
-    print(f"  {Fore.CYAN}│{Style.RESET_ALL}  {Style.BRIGHT}{Fore.WHITE}⟩ {title}{Style.RESET_ALL}  {Fore.CYAN}│{Style.RESET_ALL}")
-    print(f"  {Fore.CYAN}╰{'─' * width}╯{Style.RESET_ALL}")
-    print()
-
 
 # ── OS-specific fetchers ──────────────────────────────────────────────────────
 
@@ -114,7 +65,7 @@ def get_networks_windows():
     """Return list of (network_name, password) tuples on Windows."""
     output = _run(["netsh", "wlan", "show", "profiles"])
     if output is None:
-        print(f"\n  {Fore.RED}✗  Could not run 'netsh'. Are you on Windows?{Style.RESET_ALL}\n")
+        print(f"{Fore.RED}Error: Could not run 'netsh'. Are you on Windows?{Style.RESET_ALL}")
         sys.exit(1)
 
     networks = re.findall(r"All User Profile\s*:\s*(.+)", output)
@@ -149,8 +100,8 @@ def get_networks_macos():
 
     if not networks:
         print(
-            f"\n  {Fore.YELLOW}⚠  No preferred networks found. "
-            f"Try running as admin if you expect results.{Style.RESET_ALL}\n"
+            f"{Fore.YELLOW}No preferred networks found. "
+            f"Try running as an admin if you expect results.{Style.RESET_ALL}"
         )
         return []
 
@@ -183,8 +134,8 @@ def get_networks_linux():
             files = os.listdir(conn_dir)
         except PermissionError:
             print(
-                f"\n  {Fore.RED}✗  Permission denied reading {conn_dir}. "
-                f"Try: {Style.BRIGHT}sudo python wifipass.py{Style.RESET_ALL}\n"
+                f"{Fore.RED}Permission denied reading {conn_dir}. "
+                f"Try running with sudo.{Style.RESET_ALL}"
             )
             sys.exit(1)
 
@@ -212,8 +163,8 @@ def get_networks_linux():
 
     if not found_dir:
         print(
-            f"\n  {Fore.RED}✗  NetworkManager config directory not found. "
-            f"Only NetworkManager-based systems are supported on Linux.{Style.RESET_ALL}\n"
+            f"{Fore.RED}NetworkManager config directory not found. "
+            f"Only NetworkManager-based systems are supported on Linux.{Style.RESET_ALL}"
         )
         sys.exit(1)
 
@@ -229,72 +180,49 @@ def get_networks():
     elif system == "Linux":
         return get_networks_linux()
     else:
-        print(f"\n  {Fore.RED}✗  Unsupported OS: {system}{Style.RESET_ALL}\n")
+        print(f"{Fore.RED}Unsupported OS: {system}{Style.RESET_ALL}")
         sys.exit(1)
 
 
 # ── display ───────────────────────────────────────────────────────────────────
 
-def _c(text, *codes):
-    """Wrap text in ANSI codes, reset after."""
-    return "".join(codes) + text + Style.RESET_ALL
-
-
 def print_table(networks, show_passwords):
     if not networks:
-        print(f"  {Fore.YELLOW}⚠  No saved WiFi networks found.{Style.RESET_ALL}\n")
+        print(f"{Fore.YELLOW}No saved WiFi networks found.{Style.RESET_ALL}")
         return
 
     col1 = max(len("Network"), max(len(n) for n, _ in networks))
-    col2 = max(len("Password"), 20)
+    col2 = max(len("Password"), 16)
 
-    B = Fore.CYAN + Style.DIM          # border color
-    R = Style.RESET_ALL
+    border_top    = f"┌{'─' * (col1 + 2)}┬{'─' * (col2 + 2)}┐"
+    border_header = f"├{'─' * (col1 + 2)}┼{'─' * (col2 + 2)}┤"
+    border_bottom = f"└{'─' * (col1 + 2)}┴{'─' * (col2 + 2)}┘"
+    row_fmt       = "│ {:<{w1}} │ {:<{w2}} │"
 
-    top    = f"{B}┌{'─' * (col1 + 3)}┬{'─' * (col2 + 3)}┐{R}"
-    mid    = f"{B}├{'─' * (col1 + 3)}┼{'─' * (col2 + 3)}┤{R}"
-    bottom = f"{B}└{'─' * (col1 + 3)}┴{'─' * (col2 + 3)}┘{R}"
+    print(border_top)
+    print(row_fmt.format("Network", "Password", w1=col1, w2=col2))
+    print(border_header)
 
-    def border(left, right, inner):
-        return f"{B}{left}{R} {{:<{{w1}}}} {B}{inner}{R} {{:<{{w2}}}} {B}{right}{R}"
-
-    print(top)
-    # Header
-    header_net = _c(f"{'Network':<{col1}}", Style.BRIGHT, Fore.WHITE)
-    header_pw  = _c(f"{'Password':<{col2}}", Style.BRIGHT, Fore.WHITE)
-    print(f"{B}│{R}  {header_net}  {B}│{R}  {header_pw}  {B}│{R}")
-    print(mid)
-
-    with_pw = 0
     for name, password in networks:
-        if password:
-            with_pw += 1
-            display_pw = password if show_passwords else mask(password)
-            name_str = _c(f"{name:<{col1}}", Fore.CYAN, Style.BRIGHT)
-            pw_str   = _c(f"{display_pw:<{col2}}", Fore.GREEN)
+        if show_passwords:
+            display_pw = password if password else "(none)"
+            color = Fore.GREEN if password else Fore.RED
         else:
-            display_pw = "(none)"
-            name_str = _c(f"{name:<{col1}}", Style.DIM)
-            pw_str   = _c(f"{display_pw:<{col2}}", Style.DIM)
+            display_pw = mask(password) if password else "(none)"
+            color = Fore.GREEN if password else Fore.RED
 
-        print(f"{B}│{R}  {name_str}  {B}│{R}  {pw_str}  {B}│{R}")
+        print(
+            "│ "
+            + f"{color}{name:<{col1}}{Style.RESET_ALL}"
+            + " │ "
+            + f"{color}{display_pw:<{col2}}{Style.RESET_ALL}"
+            + " │"
+        )
 
-    print(bottom)
+    print(border_bottom)
 
-    # Summary footer
-    total = len(networks)
-    open_nets = total - with_pw
-    summary = (
-        f"  {Style.DIM}{total} network{'s' if total != 1 else ''}"
-        f"  ·  {Fore.GREEN}{Style.BRIGHT}{with_pw} with password{'s' if with_pw != 1 else ''}{Style.RESET_ALL}"
-        f"{Style.DIM}  ·  {open_nets} open{Style.RESET_ALL}"
-    )
-    print()
-    print(summary)
-
-    if not show_passwords and with_pw:
-        print(f"  {Style.DIM}Run with --show to reveal passwords{Style.RESET_ALL}")
-    print()
+    if not show_passwords:
+        print(f"\n{Style.DIM}Use --show to reveal passwords{Style.RESET_ALL}")
 
 
 # ── export ────────────────────────────────────────────────────────────────────
@@ -312,10 +240,10 @@ def export_networks(networks, path):
             writer.writeheader()
             writer.writerows(data)
     else:
-        print(f"\n  {Fore.RED}✗  Unsupported format '{ext}'. Use .json or .csv{Style.RESET_ALL}\n")
+        print(f"{Fore.RED}Unsupported export format '{ext}'. Use .json or .csv{Style.RESET_ALL}")
         sys.exit(1)
 
-    print(f"\n  {Fore.GREEN}✓  Exported {len(networks)} network(s) to {Style.BRIGHT}{path}{Style.RESET_ALL}\n")
+    print(f"{Fore.GREEN}Exported {len(networks)} network(s) to {path}{Style.RESET_ALL}")
 
 
 # ── clipboard ─────────────────────────────────────────────────────────────────
@@ -325,23 +253,23 @@ def copy_password(networks, target):
         ((n, p) for n, p in networks if n.lower() == target.lower()), None
     )
     if match is None:
-        print(f"\n  {Fore.RED}✗  '{target}' not found in saved profiles.{Style.RESET_ALL}\n")
+        print(f"{Fore.RED}Network '{target}' not found in saved profiles.{Style.RESET_ALL}")
         sys.exit(1)
 
     name, password = match
     if not password:
-        print(f"\n  {Fore.YELLOW}⚠  '{name}' has no saved password (open network).{Style.RESET_ALL}\n")
+        print(f"{Fore.YELLOW}'{name}' has no saved password (open network).{Style.RESET_ALL}")
         sys.exit(0)
 
     if not HAS_CLIPBOARD:
         print(
-            f"\n  {Fore.RED}✗  pyperclip is not installed. "
-            f"Run: {Style.BRIGHT}pip install pyperclip{Style.RESET_ALL}\n"
+            f"{Fore.RED}pyperclip is not installed. "
+            f"Run: pip install pyperclip{Style.RESET_ALL}"
         )
         sys.exit(1)
 
     pyperclip.copy(password)
-    print(f"\n  {Fore.GREEN}✓  Password for {Style.BRIGHT}'{name}'{Style.RESET_ALL}{Fore.GREEN} copied to clipboard.{Style.RESET_ALL}\n")
+    print(f"{Fore.GREEN}Password for '{name}' copied to clipboard.{Style.RESET_ALL}")
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -377,16 +305,13 @@ def parse_args():
 def main():
     args = parse_args()
 
-    print_banner()
-
-    with Spinner("Scanning saved networks"):
-        networks = get_networks()
+    networks = get_networks()
 
     if args.search:
         term = args.search.lower()
         networks = [(n, p) for n, p in networks if term in n.lower()]
         if not networks:
-            print(f"  {Fore.YELLOW}⚠  No networks matching '{args.search}' found.{Style.RESET_ALL}\n")
+            print(f"{Fore.YELLOW}No networks matching '{args.search}' found.{Style.RESET_ALL}")
             sys.exit(0)
 
     if args.copy:
